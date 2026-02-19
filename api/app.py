@@ -1,6 +1,6 @@
 from flask import Flask, render_template, request, jsonify, Response
-from flask_cors import CORS
 import os
+from flask_cors import CORS
 import pandas as pd
 import time
 
@@ -12,7 +12,12 @@ from chatbot_api import ChatbotAPI   # make sure this path is correct
 # --------------------------------
 
 app = Flask(__name__)
-CORS(app)  # Enable CORS for all routes
+
+CORS(
+    app,
+    resources={r"/*": {"origins": "http://localhost:8080"}},
+    supports_credentials=True
+)
 
 UPLOAD_FOLDER = "uploads"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
