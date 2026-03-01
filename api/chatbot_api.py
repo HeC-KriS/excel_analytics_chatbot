@@ -24,6 +24,7 @@ import uuid
 from typing import Optional, Dict, Any, List
 from dataclasses import dataclass, asdict
 from datetime import datetime
+import traceback
 
 # Add parent directory to path for imports
 import sys
@@ -78,16 +79,23 @@ class ChatbotAPI:
     All methods return standardized APIResponse objects.
     """
     
-    def __init__(self, db_path: str = None):
+    def __init__(self, db_path: str = None, session_id: str = None):
         """
         Initialize the API.
         
         Args:
             db_path: Optional path to DuckDB database
+            session_id: Optional session ID for isolation
         """
+        self._session_id = session_id or str(uuid.uuid4())
+        # Create session-specific database path for isolation
+        if db_path is None:
+            session_db_dir = os.path.join("data", "sessions")
+            os.makedirs(session_db_dir, exist_ok=True)
+            db_path = os.path.join(session_db_dir, f"session_{self._session_id}.duckdb")
         self._chatbot = ExcelAnalyticsChatbot(db_path)
-        self._session_id = str(uuid.uuid4())
         self._history: List[Dict] = []
+        self._loaded_files: List[str] = []
     
     @property
     def session_id(self) -> str:
@@ -131,48 +139,61 @@ class ChatbotAPI:
             return 0
     
     def load_file(self, file_path: str, table_name: str = None, 
-                  text_column: str = None) -> APIResponse:
+                  text_column: str = None, max_retries: int = 3) -> APIResponse:
         """
-        Load a CSV or Excel file.
+        Load a CSV or Excel file with retry mechanism.
         
         Args:
             file_path: Path to CSV or Excel file
             table_name: Optional custom table name
             text_column: Optional text column for RAG analysis
+            max_retries: Maximum number of retry attempts
             
         Returns:
             APIResponse with load result
         """
-        try:
-            if not os.path.exists(file_path):
+        for attempt in range(max_retries):
+            try:
+                if not os.path.exists(file_path):
+                    return APIResponse(
+                        success=False, 
+                        error="Unable to locate the specified file. Please check the file path and try again."
+                    )
+                
+                table = self._chatbot.load_data(file_path, table_name, text_column)
+                self._loaded_files.append(file_path)
+                
                 return APIResponse(
-                    success=False, 
-                    error=f"File not found: {file_path}"
+                    success=True,
+                    data={
+                        "table_name": table,
+                        "text_column": self._chatbot.text_column,
+                        "columns": self._chatbot.db.get_columns(table),
+                        "row_count": self._get_row_count(),
+                        "file_path": file_path
+                    }
                 )
-            
-            table = self._chatbot.load_data(file_path, table_name, text_column)
-            
-            return APIResponse(
-                success=True,
-                data={
-                    "table_name": table,
-                    "text_column": self._chatbot.text_column,
-                    "columns": self._chatbot.db.get_columns(table),
-                    "row_count": self._get_row_count()
-                }
-            )
-        except Exception as e:
-            return APIResponse(success=False, error=str(e))
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    print(f"Load attempt {attempt + 1} failed: {str(e)}. Retrying...")
+                    continue
+                else:
+                    # Final attempt failed - return safe message
+                    return APIResponse(
+                        success=False, 
+                        error="We're having trouble loading your file. Please ensure it's a valid CSV or Excel file and try again."
+                    )
     
     def ask(self, question: str, constraints: Dict = None, 
-            include_routing: bool = False) -> APIResponse:
+            include_routing: bool = False, max_retries: int = 3) -> APIResponse:
         """
-        Ask a question and get an answer.
+        Ask a question and get an answer with retry mechanism.
         
         Args:
             question: Natural language question
             constraints: Optional filters to apply
             include_routing: Whether to include routing info in response
+            max_retries: Maximum number of retry attempts
             
         Returns:
             APIResponse with answer
@@ -180,38 +201,64 @@ class ChatbotAPI:
         if not self.is_data_loaded:
             return APIResponse(
                 success=False,
-                error="No data loaded. Please load a file first."
+                error="Please upload a data file first to start analyzing."
             )
         
-        try:
-            # Get routing info if requested
-            routing_info = None
-            if include_routing:
-                routing_info = self._chatbot.router.route(question)
-            
-            # Get answer
-            answer = self._chatbot.ask(question, constraints)
-            
-            # Record in history
-            self._history.append({
-                "question": question,
-                "answer": answer[:500] + "..." if len(answer) > 500 else answer,
-                "timestamp": datetime.utcnow().isoformat(),
-                "route": routing_info["route"] if routing_info else None
-            })
-            
-            response_data = {
-                "answer": answer,
-                "question": question
-            }
-            
-            if include_routing:
-                response_data["routing"] = routing_info
-            
-            return APIResponse(success=True, data=response_data)
-            
-        except Exception as e:
-            return APIResponse(success=False, error=str(e))
+        for attempt in range(max_retries):
+            try:
+                # Get routing info if requested
+                routing_info = None
+                if include_routing:
+                    routing_info = self._chatbot.router.route(question)
+                
+                # Get answer
+                answer = self._chatbot.ask(question, constraints)
+                
+                # Validate that we got a real answer, not a generic one
+                if self._is_generic_answer(answer) and attempt < max_retries - 1:
+                    print(f"Got generic answer on attempt {attempt + 1}, retrying...")
+                    continue
+                
+                # Record in history
+                self._history.append({
+                    "question": question,
+                    "answer": answer[:500] + "..." if len(answer) > 500 else answer,
+                    "timestamp": datetime.utcnow().isoformat(),
+                    "route": routing_info["route"] if routing_info else None
+                })
+                
+                response_data = {
+                    "answer": answer,
+                    "question": question
+                }
+                
+                if include_routing:
+                    response_data["routing"] = routing_info
+                
+                return APIResponse(success=True, data=response_data)
+                
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    print(f"Ask attempt {attempt + 1} failed: {str(e)}. Retrying...")
+                    continue
+                else:
+                    # Final attempt failed - return safe message
+                    return APIResponse(
+                        success=False, 
+                        error="I'm having trouble processing your question right now. Could you try rephrasing it or asking something else?"
+                    )
+    
+    def _is_generic_answer(self, answer: str) -> bool:
+        """Check if answer is too generic/vague."""
+        generic_phrases = [
+            "some meaningful patterns",
+            "further analysis may be needed",
+            "I'm sorry",
+            "I cannot",
+            "Error processing"
+        ]
+        answer_lower = answer.lower()
+        return any(phrase.lower() in answer_lower for phrase in generic_phrases)
     
     def get_schema(self, detailed: bool = False) -> APIResponse:
         """

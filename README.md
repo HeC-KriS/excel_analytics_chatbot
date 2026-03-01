@@ -6,10 +6,15 @@ An intelligent chatbot for analyzing Excel/CSV data using natural language queri
 
 - **🔒 Fully Local**: Uses Ollama (local LLM) and sentence-transformers (local embeddings)
 - **📊 Any Excel/CSV File**: Load and analyze any data file
+- **💬 Multiple Conversations**: Support for multiple simultaneous conversations with isolated data
 - **🧠 Smart Routing**: Automatically routes questions to the best analysis method
 - **📝 Column Explanation**: Properly explains all columns and data structure
 - **📈 Trend Analysis**: Analyze patterns over time
 - **🔍 Hybrid Analysis**: Combines numerical + text analysis for comprehensive insights
+- **🔄 Automatic Retry**: 3-attempt retry mechanism for robust error handling
+- **💾 Local Storage**: Conversations persist across browser sessions
+- **🛡️ Error Resilience**: Comprehensive error handling with user-friendly messages
+- **✅ Real Analysis**: Ensures genuine data-driven insights, not generic responses
 - **🌐 API Ready**: Clean API layer for web/app integration
 
 ## Query Types
@@ -171,11 +176,32 @@ Environment variables:
 
 ## How It Works
 
-1. **Load Data**: CSV/Excel → DuckDB table
+1. **Load Data**: CSV/Excel → DuckDB table (isolated per conversation)
 2. **Route Question**: Smart router analyzes question type
 3. **Select Handler**: Routes to appropriate handler (SQL, Cluster, RAG, Schema, Trend, Hybrid)
-4. **Process**: Handler retrieves/analyzes data
-5. **Generate Response**: LLM formats results into natural language
+4. **Process**: Handler retrieves/analyzes data with automatic retry (up to 3 attempts)
+5. **Validate**: Ensures response contains real data, not generic statements
+6. **Generate Response**: LLM formats results into natural language
+7. **Persist**: Conversation saved to localStorage for future sessions
+
+## New Features
+
+### Multi-Conversation Support
+- Each conversation has its own isolated database instance
+- Upload multiple Excel files across different conversations
+- Switch between conversations without data conflicts
+- All conversations persist in localStorage
+
+### Robust Error Handling
+- **3-Attempt Retry**: Automatically retries failed operations up to 3 times
+- **User-Friendly Messages**: No technical errors shown to users
+- **Graceful Degradation**: Provides helpful alternatives when operations fail
+- **Real Analysis Validation**: Detects and retries generic/fake responses
+
+### Data Isolation
+- Each conversation uses a separate database file: `data/sessions/session_{id}.duckdb`
+- Uploaded files stored in session-specific folders: `uploads/{session_id}/`
+- No data leakage between conversations
 
 ## Local Model Requirements
 

@@ -29,6 +29,7 @@ wheels/
 data/analytics.duckdb*
 api/data/
 api/uploads/
+*.csv
 
 # IDE
 .vscode/

@@ -1,7 +1,7 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import type { UploadedFile } from "../components/FileUploadPanel";
 import type { ChatMessage } from "../components/ChatArea";
-import { api } from "../services/api";
+import { api, setSessionId } from "../services/api";
 
 interface ChatSession {
   id: string;
@@ -14,20 +14,93 @@ interface ChatSession {
 
 const generateId = () => Math.random().toString(36).slice(2, 10);
 
+// Local storage key
+const STORAGE_KEY = "excel_analytics_sessions";
+const ACTIVE_SESSION_KEY = "excel_analytics_active_session";
+
+// Save sessions to localStorage
+const saveSessions = (sessions: ChatSession[]) => {
+  try {
+    const serialized = sessions.map(s => ({
+      ...s,
+      timestamp: s.timestamp.toISOString()
+    }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(serialized));
+  } catch (error) {
+    console.error("Failed to save sessions to localStorage:", error);
+  }
+};
+
+// Load sessions from localStorage
+const loadSessions = (): ChatSession[] => {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (!stored) return [];
+    
+    const parsed = JSON.parse(stored);
+    return parsed.map((s: any) => ({
+      ...s,
+      timestamp: new Date(s.timestamp)
+    }));
+  } catch (error) {
+    console.error("Failed to load sessions from localStorage:", error);
+    return [];
+  }
+};
+
+// Save active session ID
+const saveActiveSessionId = (id: string) => {
+  try {
+    localStorage.setItem(ACTIVE_SESSION_KEY, id);
+  } catch (error) {
+    console.error("Failed to save active session:", error);
+  }
+};
+
+// Load active session ID
+const loadActiveSessionId = (): string | null => {
+  try {
+    return localStorage.getItem(ACTIVE_SESSION_KEY);
+  } catch (error) {
+    console.error("Failed to load active session:", error);
+    return null;
+  }
+};
+
 export const useChatEngine = () => {
-  const [sessions, setSessions] = useState<ChatSession[]>([
-    {
+  // Initialize from localStorage or create default
+  const [sessions, setSessions] = useState<ChatSession[]>(() => {
+    const loaded = loadSessions();
+    if (loaded.length > 0) return loaded;
+    
+    return [{
       id: "default",
       name: "Welcome Chat",
       timestamp: new Date(),
       messages: [],
       file: null,
-    },
-  ]);
-  const [activeSessionId, setActiveSessionId] = useState("default");
+    }];
+  });
+  
+  const [activeSessionId, setActiveSessionId] = useState(() => {
+    const loaded = loadActiveSessionId();
+    return loaded || "default";
+  });
+  
   const [isTyping, setIsTyping] = useState(false);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
+  
+  // Save sessions to localStorage whenever they change
+  useEffect(() => {
+    saveSessions(sessions);
+  }, [sessions]);
+  
+  // Save active session whenever it changes and update API session
+  useEffect(() => {
+    saveActiveSessionId(activeSessionId);
+    setSessionId(activeSessionId);
+  }, [activeSessionId]);
 
   const updateSession = useCallback(
     (id: string, updater: (s: ChatSession) => ChatSession) => {
@@ -110,7 +183,7 @@ export const useChatEngine = () => {
       setIsTyping(true);
 
       try {
-        // Call the real backend API
+        // Call the real backend API with retry logic built-in
         const response = await api.ask(content);
         
         let aiContent = "";
@@ -118,7 +191,8 @@ export const useChatEngine = () => {
         if (response.success && response.data?.answer) {
           aiContent = response.data.answer;
         } else {
-          aiContent = response.error || "Sorry, I encountered an error processing your request.";
+          // Use the error message from backend (already user-friendly)
+          aiContent = response.error || "I'm having trouble processing that question. Could you try rephrasing it?";
         }
 
         const aiMsg: ChatMessage = {
@@ -133,10 +207,11 @@ export const useChatEngine = () => {
           messages: [...s.messages, aiMsg],
         }));
       } catch (error) {
+        console.error("Message send error:", error);
         const errorMsg: ChatMessage = {
           id: generateId(),
           role: "ai",
-          content: "Sorry, I couldn't connect to the backend. Please make sure the backend server is running.",
+          content: "I'm having trouble connecting right now. Please check your internet connection and make sure the server is running.",
           timestamp: new Date(),
         };
 

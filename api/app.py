@@ -1,8 +1,9 @@
-from flask import Flask, render_template, request, jsonify, Response
+from flask import Flask, render_template, request, jsonify, Response, session
 from flask_cors import CORS
 import os
 import pandas as pd
 import time
+from datetime import timedelta
 
 from chatbot_api import ChatbotAPI   # make sure this path is correct
 
@@ -12,7 +13,16 @@ from chatbot_api import ChatbotAPI   # make sure this path is correct
 # --------------------------------
 
 app = Flask(__name__)
-CORS(app)  # Enable CORS for all routes
+app.secret_key = os.urandom(24)  # For session management
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=1)
+
+CORS(
+    app,
+    origins=["http://localhost:8080"],
+    supports_credentials=True,
+    allow_headers=["Content-Type", "Session-ID"],
+    methods=["GET", "POST", "OPTIONS"]
+)
 
 UPLOAD_FOLDER = "uploads"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -20,8 +30,24 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 
 
-# Single chatbot instance
-chatbot = ChatbotAPI()
+# Dictionary to store chatbot instances per session
+chatbot_sessions = {}
+
+
+def get_or_create_chatbot(session_id: str = None) -> ChatbotAPI:
+    """Get existing chatbot for session or create new one."""
+    if session_id is None:
+        session_id = request.headers.get('Session-ID') or session.get('session_id')
+    
+    if not session_id:
+        import uuid
+        session_id = str(uuid.uuid4())
+        session['session_id'] = session_id
+    
+    if session_id not in chatbot_sessions:
+        chatbot_sessions[session_id] = ChatbotAPI(session_id=session_id)
+    
+    return chatbot_sessions[session_id]
 
 
 # --------------------------------
@@ -124,38 +150,42 @@ def home():
 
 @app.route("/upload", methods=["POST"])
 def upload_file():
-
-    if "file" not in request.files:
-        return jsonify({"success": False, "error": "No file uploaded"})
-
-    file = request.files["file"]
-
-    if file.filename == "":
-        return jsonify({"success": False, "error": "No file selected"})
-
-    filename = file.filename.lower()
-    filepath = os.path.join(app.config["UPLOAD_FOLDER"], file.filename)
-
-    file.save(filepath)
-
     try:
+        if "file" not in request.files:
+            return jsonify({"success": False, "error": "No file uploaded"})
+
+        file = request.files["file"]
+
+        if file.filename == "":
+            return jsonify({"success": False, "error": "No file selected"})
+
+        # Get or create chatbot for this session
+        chatbot = get_or_create_chatbot()
+        session_id = chatbot.session_id
+
+        filename = file.filename.lower()
+        # Create session-specific upload folder
+        session_upload_folder = os.path.join(app.config["UPLOAD_FOLDER"], session_id)
+        os.makedirs(session_upload_folder, exist_ok=True)
+        filepath = os.path.join(session_upload_folder, file.filename)
+
+        file.save(filepath)
 
         if filename.endswith(".csv"):
-
             cleaned_path = clean_csv(filepath)
             result = chatbot.load_file(cleaned_path)
-
         else:
-
             result = chatbot.load_file(filepath)
 
-        return jsonify(result.to_dict())
+        response_data = result.to_dict()
+        response_data['session_id'] = session_id
+        return jsonify(response_data)
 
     except Exception as e:
-
+        print(f"Upload error: {str(e)}")
         return jsonify({
             "success": False,
-            "error": str(e)
+            "error": "Unable to upload file. Please try again with a valid CSV or Excel file."
         })
 
 
@@ -165,30 +195,30 @@ def upload_file():
 
 @app.route("/ask", methods=["POST"])
 def ask():
-
-    data = request.get_json()
-    question = data.get("question", "").strip()
-
-    if not question:
-        return jsonify({"success": False, "error": "Empty question"})
-
-    # Format with Markdown instructions
-    formatted = (
-        question
-        + "\n\nFormat your answer using Markdown with headings, bullet points, bold text, and tables where appropriate."
-    )
-
     try:
+        data = request.get_json()
+        question = data.get("question", "").strip()
+
+        if not question:
+            return jsonify({"success": False, "error": "Please enter a question."})
+
+        # Get chatbot for this session
+        chatbot = get_or_create_chatbot()
+
+        # Format with Markdown instructions
+        formatted = (
+            question
+            + "\n\nFormat your answer using Markdown with headings, bullet points, bold text, and tables where appropriate. Provide specific numbers and real data from the analysis, not generic statements."
+        )
 
         result = chatbot.ask(formatted)
-
         return jsonify(result.to_dict())
 
     except Exception as e:
-
+        print(f"Ask error: {str(e)}")
         return jsonify({
             "success": False,
-            "error": str(e)
+            "error": "I'm having trouble processing your question. Please try rephrasing it or ask something else."
         })
 
 
@@ -198,49 +228,53 @@ def ask():
 
 @app.route("/ask_stream", methods=["POST"])
 def ask_stream():
+    try:
+        data = request.get_json()
+        question = data.get("question", "").strip()
 
-    data = request.get_json()
-    question = data.get("question", "").strip()
+        if not question:
+            return jsonify({"success": False, "error": "Please enter a question."})
 
-    if not question:
-        return jsonify({"success": False, "error": "Empty question"})
+        # Get chatbot for this session
+        chatbot = get_or_create_chatbot()
 
-    formatted = (
-        question
-        + "\n\nFormat your answer in Markdown using headings, bullet points, and tables."
-    )
+        formatted = (
+            question
+            + "\n\nFormat your answer in Markdown using headings, bullet points, and tables. Provide specific numbers and real data."
+        )
 
-    def generate():
+        def generate():
+            try:
+                # Get full response first
+                result = chatbot.ask(formatted)
 
-        try:
+                # Adjust if your API differs
+                text = result.text if hasattr(result, "text") else result.to_dict().get("data", {}).get("answer", "")
 
-            # Get full response first
-            result = chatbot.ask(formatted)
+                words = text.split(" ")
 
-            # Adjust if your API differs
-            text = result.text if hasattr(result, "text") else result.to_dict().get("answer", "")
+                for word in words:
+                    yield f"data: {word}\n\n"
+                    time.sleep(0.05)  # typing speed
 
-            words = text.split(" ")
+                yield "data: [DONE]\n\n"
 
-            for word in words:
-                yield f"data: {word}\n\n"
-                time.sleep(0.05)  # typing speed
+            except Exception as e:
+                print(f"Stream error: {str(e)}")
+                yield f"data: I'm having trouble answering that question. Please try rephrasing.\n\n"
+                yield "data: [DONE]\n\n"
 
-            yield "data: [DONE]\n\n"
-
-        except Exception as e:
-
-            yield f"data: ERROR: {str(e)}\n\n"
-
-
-    return Response(
-        generate(),
-        mimetype="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no"  # Disable buffering (NGINX)
-        }
-    )
+        return Response(
+            generate(),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no"  # Disable buffering (NGINX)
+            }
+        )
+    except Exception as e:
+        print(f"Stream setup error: {str(e)}")
+        return jsonify({"success": False, "error": "Unable to process streaming request."})
 
 
 # --------------------------------
@@ -249,17 +283,16 @@ def ask_stream():
 
 @app.route("/schema")
 def schema():
-
     try:
-
+        chatbot = get_or_create_chatbot()
         result = chatbot.get_schema()
         return jsonify(result.to_dict())
 
     except Exception as e:
-
+        print(f"Schema error: {str(e)}")
         return jsonify({
             "success": False,
-            "error": str(e)
+            "error": "Unable to retrieve schema information. Please make sure a file is loaded."
         })
 
 
